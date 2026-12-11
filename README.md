@@ -76,7 +76,7 @@ type prompts\nightly_digest.txt | claude -p ^
 python -m unittest discover tests
 ```
 
-CI runs them on Windows and Linux with Python 3.8 and 3.12.
+CI runs them on Windows and Linux with Python 3.9 and 3.13. The checker uses only the standard library and also runs on 3.8.
 
 ## A valid launcher is only the start
 
