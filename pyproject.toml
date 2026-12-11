@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-launcher-check"
-version = "1.0.0"
+version = "1.1.0"
 description = "Catch the cmd.exe hazards that silently break scheduled Claude Code launchers (.bat)."
 readme = "README.md"
 license = { text = "MIT" }

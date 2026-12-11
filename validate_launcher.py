@@ -5,8 +5,8 @@ cmd.exe hazards that silently break scheduled runs.
 
     python validate_launcher.py your_launcher.bat
 
-Only -p is required; --model, --allowedTools, --max-turns and --output-format are
-checked when present. Exit code 0 = PASS, 1 = FAIL (safe to use in a pre-commit hook).
+Only -p is required; every other flag is checked when present, and a flag the
+checker doesn't know (a typo such as --modle) fails. Exit code 0 = PASS, 1 = FAIL (safe to use in a pre-commit hook).
 
 WHY THIS EXISTS: batch files that build a `claude -p "..."` invocation as a
 hand-edited string are fragile in ways that are invisible to a human
@@ -50,8 +50,7 @@ in the first place.
 CHECKS:
 
   A. `claude` invocation quote balance + argv shape:
-     1. Exactly one -p, and at most one each of --model, --allowedTools,
-        --max-turns and --output-format.
+     1. Exactly one -p, and at most one of each other known flag.
      2. Each flag has exactly one value token (no stray positional tokens
         wedged between flags). Exception: when the prompt is piped in
         (`type prompt.txt | claude -p ...`, the form README.md
@@ -69,9 +68,10 @@ CHECKS:
   B. Paren-block hazards:
      5. Every multi-line parenthesized block (`if ... (` / `) else (`
         opener, closed by a standalone `)` line) is scanned line-by-line
-        for any unescaped '(' or ')' character in its body. ANY such
-        occurrence, whether or not the parens look locally "balanced"
-        within one line, is flagged — a balanced-looking pair is exactly
+        for any unescaped '(' or ')' character in its body outside double
+        quotes (quoted text can't end a block). ANY such occurrence,
+        whether or not the parens look locally "balanced" within one line,
+        is flagged — a balanced-looking pair is exactly
         the shape that breaks cmd.exe's block-boundary resolution.
      6. Single-line inline blocks (`cmd || (...)`) get the same treatment:
         the outer delimiter pair is exempted, anything else inside is a
@@ -85,7 +85,11 @@ CHECKS:
      -p or --allowedTools value could silently truncate or corrupt the
      prompt sent to claude with no error at all. Any '%' inside those two
      quoted values that is not part of a well-formed %NAME% pair or a
-     doubled %% (literal percent) is flagged.
+     doubled %% (literal percent) is flagged. %1, %* and %~dp0 style
+     batch variables are accepted.
+
+  F. Unfilled <<PLACEHOLDER>> values and unknown flags in a claude
+     invocation fail.
 
   D. Other cmd.exe metacharacters ('&', '|', '<', '>', '^' itself) appearing
      unescaped inside echo/REM text within a paren block are caught by the
@@ -121,8 +125,18 @@ BLOCK_HAZARD_CHARS = set("()&|<>^")
 STRUCTURAL_CHARS = set("()")
 
 EXPECTED_FLAGS = ["-p", "--model", "--allowedTools", "--max-turns", "--output-format"]
-QUOTED_FLAGS = {"-p", "--allowedTools"}
-BARE_FLAGS = {"--model", "--max-turns", "--output-format"}
+# Other `claude` flags a launcher may use. Each takes exactly one value, except the
+# NO_VALUE_FLAGS. Anything else that starts with - is reported as an unknown flag
+# (a typo such as --modle would otherwise slip through).
+OPTIONAL_FLAGS = ["--permission-mode", "--max-budget-usd", "--disallowedTools", "--fallback-model",
+                  "--mcp-config", "--strict-mcp-config", "--add-dir", "--settings", "--append-system-prompt",
+                  "--verbose"]
+NO_VALUE_FLAGS = {"--strict-mcp-config", "--verbose"}
+QUOTED_FLAGS = {"-p", "--allowedTools", "--disallowedTools", "--append-system-prompt"}
+BARE_FLAGS = {"--model", "--max-turns", "--output-format", "--permission-mode", "--max-budget-usd",
+              "--fallback-model"}
+# --mcp-config, --add-dir and --settings take one path, quoted or bare.
+PLACEHOLDER_RE = re.compile(r"<<[A-Za-z0-9_ -]+>>")
 
 # cmd.exe's real hard limit is 8191 characters per physical line read from
 # a batch file. 8000 leaves a conservative safety margin so this fires well
@@ -131,6 +145,12 @@ MAX_LINE_LENGTH = 8000
 
 
 LABEL_RE = re.compile(r"^:([A-Za-z_][A-Za-z0-9_-]*)\s*$")
+# `claude` at the start of a command: line start, after a pipe, after & or &&, or after `call`;
+# bare, or as a path to claude.exe / claude.cmd (quoted if it has spaces).
+CLAUDE_RE = re.compile(
+    r'(^\s*|\|\s*|&&?\s*|\bcall\s+)'
+    r'("[^"]*[\\/]claude(?:\.exe|\.cmd)?"|(?:[^"\s|&]*[\\/])?claude(?:\.exe|\.cmd)?)(?=\s|$)',
+    re.IGNORECASE)
 
 
 def extract_invocations(text: str):
@@ -161,7 +181,7 @@ def extract_invocations(text: str):
             i += 1
             continue
 
-        if s == "claude" or s.startswith("claude ") or re.search(r"\|\s*claude(\s|$)", s):
+        if CLAUDE_RE.search(s):
             parts = []
             while i < len(lines):
                 cur = lines[i].rstrip()
@@ -243,20 +263,26 @@ def find_paren_blocks(lines):
 
 
 def scan_line_for_hazards(text, start_col=0):
-    """Scan a string for unescaped BLOCK_HAZARD_CHARS, respecting '^' as
-    an escape for the character immediately following it. Returns a list
-    of (col, char) for every unescaped hazard character found. Does NOT
-    special-case quotes: cmd.exe's block-boundary/metacharacter scan does
-    not respect quoting."""
+    """Scan a string for unescaped BLOCK_HAZARD_CHARS outside double quotes,
+    respecting '^' as an escape for the character after it. Returns a list
+    of (col, char). Text inside "..." is skipped: cmd.exe toggles its quote
+    state on every " and does not end a block on a ')' inside quotes
+    (`echo "a (b) c"` inside an if (...) block runs fine; `echo a (b) c`
+    does not). A caret inside quotes is literal, so it escapes nothing."""
     hits = []
     i = 0
     n = len(text)
+    in_q = False
     while i < n:
         ch = text[i]
-        if ch == "^":
+        if ch == '"':
+            in_q = not in_q
+        elif in_q:
+            pass
+        elif ch == "^":
             i += 2
             continue
-        if ch in BLOCK_HAZARD_CHARS:
+        elif ch in BLOCK_HAZARD_CHARS:
             hits.append((start_col + i, ch))
         i += 1
     return hits
@@ -363,35 +389,33 @@ def scan_inline_blocks(lines):
     return hazards
 
 
+# Valid batch % syntax inside a value: %%, %NAME%, %1..%9, %*, %~dp0 / %~nx1 style modifiers.
+_PERCENT_OK = re.compile(r"%%|%[A-Za-z_][A-Za-z0-9_]*%|%[0-9*]|%~[a-zA-Z$:]*[0-9]")
+
+
 def check_percent_hazards(text):
-    """Inside the -p and --allowedTools quoted values specifically, flag
-    any '%' that is not part of a well-formed %NAME% pair or a doubled
-    %% (literal percent)."""
+    """Inside the quoted -p, --allowedTools and --disallowedTools values of
+    every `claude` invocation, flag any '%' that isn't valid batch syntax
+    (a doubled %% for a literal percent, a %NAME% pair, %1, %*, %~dp0).
+    A stray % silently eats part of the prompt."""
     hazards = []
-    for flag in ("-p", "--allowedTools"):
-        m = re.search(re.escape(flag) + r'\s+"', text)
-        if not m:
-            continue
-        start = m.end()
-        end = text.find('"', start)
-        if end == -1:
-            continue
-        value = text[start:end]
-        i = 0
-        n = len(value)
-        while i < n:
-            if value[i] == "%":
-                if value[i : i + 2] == "%%":
-                    i += 2
+    for _label, inv in extract_invocations(text):
+        for flag in ("-p", "--allowedTools", "--disallowedTools"):
+            for m in re.finditer(r'(?:^|\s)' + re.escape(flag) + r'\s+"', inv):
+                start = m.end()
+                end = inv.find('"', start)
+                if end == -1:
                     continue
-                m2 = re.match(r"%[A-Za-z_][A-Za-z0-9_]*%", value[i:])
-                if m2:
-                    i += m2.end()
-                    continue
-                hazards.append((flag, i, value[max(0, i - 20) : i + 20]))
-                i += 1
-            else:
-                i += 1
+                value = inv[start:end]
+                i = 0
+                while i < len(value):
+                    if value[i] == "%":
+                        m2 = _PERCENT_OK.match(value, i)
+                        if m2:
+                            i = m2.end()
+                            continue
+                        hazards.append((flag, i, value[max(0, i - 20): i + 20]))
+                    i += 1
     return hazards
 
 
@@ -425,7 +449,7 @@ def check_paren_and_metachar_hazards(text):
                 f"line {ln + 1}, col {col + 1}: unescaped {kind} {ch!r} inside a "
                 f"parenthesized block body (opened line {open_idx + 1}, closes line "
                 f"{close_idx + 1}) -- cmd.exe counts this toward block-boundary "
-                f"resolution regardless of context; escape it as '^{ch}'. Line: {snippet!r}"
+                f"resolution because it is outside quotes; escape it as '^{ch}' or move the text inside quotes. Line: {snippet!r}"
             )
 
     for ln, col, ch, snippet in scan_inline_blocks(lines):
@@ -461,7 +485,7 @@ def _strip_redirection(cmdline: str) -> str:
     while i < len(cmdline):
         ch = cmdline[i]
         if not in_q and cmdline.startswith("<<", i) and ">>" in cmdline[i + 2:]:
-            i = cmdline.index(">>", i + 2) + 2      # a <<PLACEHOLDER>> (cmd.exe has no << operator)
+            i = cmdline.index(">>", i + 2) + 2      # skip a <<PLACEHOLDER>>; check_invocation reports it
             continue
         if ch == '"':
             in_q = not in_q
@@ -480,40 +504,60 @@ def check_invocation(label: str, invocation: str):
     is broken."""
     tag = f"[{label}] "
 
-    m = re.search(r"(^|\|\s*)(claude)(\s|$)", invocation)
+    m = CLAUDE_RE.search(invocation)
     if not m:
         return [tag + "no 'claude' invocation found in this block"]
     piped = m.group(1).strip() == "|"           # `type prompt.txt | claude -p ...`
-    cmdline = invocation[m.start(2):]
+    cmdline = "claude" + invocation[m.end(2):]  # `call "C:\...\claude.exe" -p` reads as `claude -p`
     cmdline = re.sub(r"\s*exit\s*/b.*$", "", cmdline)
     cmdline = _strip_redirection(cmdline)
 
-    tokens = tokenize(cmdline)
     errors = []
+    for ph in PLACEHOLDER_RE.findall(invocation):
+        errors.append(tag + f"unfilled placeholder {ph}: replace it with a real value "
+                      f"(outside quotes, cmd.exe reads < and > as redirection)")
+    if errors:
+        return errors
+
+    tokens = []
+    for t in tokenize(cmdline):          # --max-turns=5 is the same as --max-turns 5
+        if t.startswith("--") and "=" in t and '"' not in t.split("=", 1)[0]:
+            tokens.extend(t.split("=", 1))
+        else:
+            tokens.append(t)
 
     if not tokens or tokens[0] != "claude":
         return [tag + f"first token is {tokens[0] if tokens else '<empty>'!r}, expected 'claude'"]
 
     positions = {}
-    for flag in EXPECTED_FLAGS:
+    for flag in EXPECTED_FLAGS + OPTIONAL_FLAGS:
         idxs = [i for i, t in enumerate(tokens) if t == flag]
         if len(idxs) > 1 or (flag == "-p" and not idxs):
             errors.append(tag + f"flag {flag!r} appears {len(idxs)} time(s) in the argv, expected exactly 1")
         elif idxs:
             positions[flag] = idxs[0]
+    for t in tokens[1:]:
+        if t.startswith("-") and len(t) > 1 and t not in positions and not re.fullmatch(r"-?[0-9.]+", t):
+            errors.append(tag + f"unknown flag {t!r}: check the spelling against `claude --help` "
+                          f"(this checker knows {', '.join(EXPECTED_FLAGS + OPTIONAL_FLAGS)})")
 
     if errors:
         return errors
 
-    # any other --flag also ends the previous flag's value
-    boundaries = sorted(i for i, t in enumerate(tokens) if t.startswith("-") and not t.startswith('"'))
     ordered = sorted(positions.items(), key=lambda kv: kv[1])
 
-    for flag, pos in ordered:
-        next_pos = next((b for b in boundaries if b > pos), None)
+    for n, (flag, pos) in enumerate(ordered):
+        next_pos = ordered[n + 1][1] if n + 1 < len(ordered) else None
         value_tokens = tokens[pos + 1:next_pos] if next_pos is not None else tokens[pos + 1:]
-        if flag == "--output-format":
-            value_tokens = value_tokens[:1]
+        if flag in NO_VALUE_FLAGS:
+            if value_tokens:
+                errors.append(tag + f"flag {flag!r} takes no value, but found {value_tokens[:5]}")
+            continue
+        if flag in ("--allowedTools", "--disallowedTools") and len(value_tokens) > 1 \
+                and not any('"' in v for v in value_tokens):
+            errors.append(tag + f"{flag} lists {len(value_tokens)} separate tokens {value_tokens[:5]}: write them "
+                          f"as one quoted, comma-separated list, e.g. \"Read,Grep,Bash(git log:*)\"")
+            continue
         if flag == "-p" and piped:
             if value_tokens:
                 errors.append(tag + f"-p reads the prompt from the pipe, so it must take no value, "

@@ -15,7 +15,8 @@ This is a single-file checker (Python 3.8+, standard library only) that reads yo
 > python validate_launcher.py run_agent.bat
 FAIL: run_agent.bat
   - line 3, col 16: unescaped paren '(' inside a parenthesized block body (opened line 2, closes line 5) --
-    cmd.exe counts this toward block-boundary resolution regardless of context; escape it as '^('.
+    cmd.exe counts this toward block-boundary resolution because it is outside quotes; escape it as '^('
+    or move the text inside quotes.
     Line: 'echo Skipped (HALT file present) >> logs\runs.log'
 ```
 
@@ -25,11 +26,15 @@ FAIL: run_agent.bat
 |---|---|---|
 | **Line past 8,191 characters** | cmd.exe reads a batch file one physical line at a time into a fixed 8,191-character buffer. A long `claude -p "..."` line gets cut off, and the next line runs as its own command. | your prompt grew by one paragraph |
 | **Embedded quotes in the prompt** | Every `"` toggles quoting, so `"List every "TODO" comment"` splits into stray arguments, and `--model` and `--max-turns` swallow pieces of your prompt. | [`bad_embedded_quote.bat`](examples/bad_embedded_quote.bat) |
-| **Parentheses inside an `if (...)` block** | cmd.exe counts every unescaped `(` and `)` in a block, even inside `echo` text. `echo Skipped (HALT)` can end the block early, so a guard misfires on every run. | [`bad_paren_in_block.bat`](examples/bad_paren_in_block.bat) |
+| **Parentheses inside an `if (...)` block** | cmd.exe counts every unescaped `(` and `)` outside quotes in a block, even in `echo` text. `echo Skipped (HALT)` can end the block early, so a guard misfires on every run. Quoted text such as `--allowedTools "Bash(git log:*)"` is safe. | [`bad_paren_in_block.bat`](examples/bad_paren_in_block.bat) |
 | **Stray tokens between flags** | A flag that ends up with two values means quoting broke upstream. A piped prompt with a value after `-p` is the same bug. | [`bad_stray_token.bat`](examples/bad_stray_token.bat) |
+| **Misspelled or unknown flags** | `--modle sonnet` isn't an error until the scheduled run. The checker knows `-p`, `--model`, `--allowedTools`, `--max-turns`, `--output-format`, `--permission-mode`, `--max-budget-usd`, `--disallowedTools`, `--fallback-model`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `--settings`, `--append-system-prompt` and `--verbose`, in either `--flag value` or `--flag=value` form. | see the tests |
+| **An unfilled `<<PLACEHOLDER>>`** | Outside quotes, cmd.exe reads `<` and `>` as redirection, so a template value you forgot to fill in becomes a file operation. | see the tests |
 | **A bare `%` in the prompt** | cmd.exe expands `%VAR%` even inside quotes, so `10% off` can silently eat part of your prompt. Write `%%`. | see the tests |
 
-Redirects like `>> logs\runs.log 2>&1` are understood, and so are `<<PLACEHOLDER>>` values in templates. Files saved as UTF-8 or as Notepad's "ANSI" both work.
+It finds `claude` however you call it: bare, after `call`, after `&&` or a pipe, or as a full path to `claude.exe` / `claude.cmd`. Batch variables such as `%DATE%`, `%1` and `%~dp0` in a prompt are fine, and redirects like `>> logs\runs.log 2>&1` are understood. Files saved as UTF-8 or as Notepad's "ANSI" both work.
+
+If `claude` on your machine is `claude.cmd` (an npm install), run it with `call claude ...` in a batch file. Without `call`, the batch file stops when claude finishes, and nothing after that line (your log line, your `exit /b`) runs.
 
 ## Use it
 
@@ -47,7 +52,7 @@ Pass as many `.bat` files as you like. Exit code `0` means every file passed, `1
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/jaredtrentm/claude-launcher-check
-    rev: v1.0.0
+    rev: v1.1.0
     hooks:
       - id: claude-launcher-check
 ```
