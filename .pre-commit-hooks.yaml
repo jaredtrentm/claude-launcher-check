@@ -1,0 +1,6 @@
+- id: claude-launcher-check
+  name: Claude Code launcher check
+  description: Catch cmd.exe quoting, paren and line-length hazards in .bat files that run claude -p.
+  entry: claude-launcher-check --quiet
+  language: python
+  files: \.(bat|cmd)$
